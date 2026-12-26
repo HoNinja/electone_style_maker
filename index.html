@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Electone Style File Maker v4 (Pinned Instruments + B:B:T)</title>
+<title>Electone Style File Maker</title>
 <style>
   :root {
     --bg: #141720; --panel: #1d212e; --panel2: #242938; --border: #32384c;
@@ -225,7 +225,7 @@
 
 <header>
   <span class="title">Electone Style File Maker</span>
-  <span class="badge">v4 · Pin Rows + B:B:T (max 479)</span>
+  <span class="badge">v5 · Auto-Load Kits + Pin Rows + B:B:T</span>
   <button class="primary" id="impMidiBtn">Import .mid</button>
   <input id="midiFileIn" type="file" accept=".mid,.midi" hidden>
   <button id="impB00Btn" title="Extract tick-0 SysEx and CASM chunk from a working .B00 or .sty file">Load .B00/.sty Ref</button>
@@ -480,6 +480,9 @@ const MAX_NOTE = 91;   // Yamaha G5
 const LANE_W = 228;    // Matches CSS --lane-w
 const STORAGE_KEY = 'electone_custom_kits_v2';
 const PIN_STORAGE_KEY = 'electone_pinned_notes_v1';
+const DEL_BUILTINS_KEY = 'electone_deleted_builtins_v1';
+const BUILTIN_KIT_DEFS = {};
+let userSelectedKit = false;
 const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
 const PIN_SVG = '<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.8 1.2l5 5-1.1 1.1-.8-.8-3.1 3.1.4 2.8-1.1 1.1-2.5-2.5-3.8 3.8-1.6-1.6 3.8-3.8-2.5-2.5 1.1-1.1 2.8.4 3.1-3.1-.8-.8 1.1-1.1z"/></svg>';
 
@@ -583,9 +586,109 @@ function loadStoredKits() {
   } catch (_) {}
   return clone(DEFAULT_KITS);
 }
+function loadDeletedBuiltins() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(DEL_BUILTINS_KEY) || '[]');
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch (_) { return new Set(); }
+}
+function saveDeletedBuiltins(set) {
+  try { localStorage.setItem(DEL_BUILTINS_KEY, JSON.stringify(Array.from(set))); } catch (_) {}
+}
+function kitSig(kit) {
+  const keys = Object.keys(kit.notes || {}).sort((a, b) => Number(a) - Number(b));
+  const entries = keys.map(k => {
+    const v = kit.notes[k];
+    const name = typeof v === 'string' ? v : (v.name || '');
+    const gate = typeof v === 'string' ? 0 : (v.gate ? 1 : 0);
+    return [Number(k), name, gate];
+  });
+  return JSON.stringify([kit.msb ?? 127, kit.lsb ?? 0, kit.pc ?? 0, entries]);
+}
 function persistKits() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state.kits)); }
+  // Only store custom kits and modified built-ins so future CSV updates stay fresh
+  const toSave = {};
+  Object.entries(state.kits).forEach(([k, def]) => {
+    const base = BUILTIN_KIT_DEFS[k] || DEFAULT_KITS[k];
+    if (!base || kitSig(def) !== kitSig(base)) toSave[k] = def;
+  });
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave)); }
   catch (_) { setStatus('Kit updated for this session (browser storage unavailable).'); }
+}
+function parseKitCsvText(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim());
+  if (!lines.length) return { kits: {}, count: 0 };
+  const hdr = lines[0].toLowerCase();
+  const start = (hdr.includes('kit') && hdr.includes('note')) ? 1 : 0;
+  const kits = {};
+  for (let i = start; i < lines.length; i++) {
+    const cols = parseCsvLine(lines[i]);
+    const kName = (cols[0] || '').trim();
+    const midi = parseYamahaNote(cols[1]);
+    const inst = (cols[2] || '').trim();
+    if (!kName || midi === null || !inst) continue;
+    const gate = /^(1|true|yes|\*)$/i.test((cols[3] || '').trim());
+    if (!kits[kName]) kits[kName] = { msb: 127, lsb: 0, pc: 0, notes: {} };
+    kits[kName].notes[midi] = { name: inst, gate };
+    if (cols[4] !== undefined && cols[4].trim() !== '') kits[kName].msb = clamp7(cols[4]);
+    if (cols[5] !== undefined && cols[5].trim() !== '') kits[kName].lsb = clamp7(cols[5]);
+    if (cols[6] !== undefined && cols[6].trim() !== '') kits[kName].pc = clamp7(cols[6]);
+  }
+  return { kits, count: Object.keys(kits).length };
+}
+function applyBuiltinKits(kitsMap, sourceLabel) {
+  const deleted = loadDeletedBuiltins();
+  let stored = {};
+  try { stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {}; } catch (_) {}
+
+  const merged = {};
+  // 1) Built-in CSV kits first (unless explicitly deleted)
+  Object.entries(kitsMap).forEach(([k, def]) => {
+    BUILTIN_KIT_DEFS[k] = clone(def);
+    if (!deleted.has(k)) merged[k] = clone(def);
+  });
+  // 2) Original fallback kits (GM Standard Percussion, Blank 80-Key)
+  Object.entries(DEFAULT_KITS).forEach(([k, def]) => {
+    if (!merged[k] && !deleted.has(k)) merged[k] = clone(def);
+  });
+  // 3) Preserve any user-saved custom kits or edits from localStorage
+  Object.entries(stored).forEach(([k, def]) => {
+    if (def && def.notes && !deleted.has(k)) merged[k] = def;
+  });
+
+  state.kits = merged;
+  if (!userSelectedKit && state.kits['Standard Kit 1']) {
+    const sk = state.kits['Standard Kit 1'];
+    state.ch9Kit = 'Standard Kit 1';
+    state.ch10Kit = 'Standard Kit 1';
+    state.mgrKit = 'Standard Kit 1';
+    state.ch9 = { msb: clamp7(sk.msb ?? 127), lsb: clamp7(sk.lsb ?? 0), pc: clamp7(sk.pc ?? 0) };
+    state.ch10 = { msb: clamp7(sk.msb ?? 127), lsb: clamp7(sk.lsb ?? 0), pc: clamp7(sk.pc ?? 0) };
+  }
+  refreshKitDropdowns();
+  renderAll();
+  setStatus(`Loaded ${Object.keys(kitsMap).length} built-in kit(s) from ${sourceLabel}. MSB/LSB/PC default to 127/0/0.`);
+}
+async function loadBuiltinElectoneKits() {
+  const inlineEl = document.getElementById('builtinKitsCsv');
+  const inlineText = inlineEl ? inlineEl.textContent.trim() : '';
+  if (inlineText) {
+    const { kits, count } = parseKitCsvText(inlineText);
+    if (count) { applyBuiltinKits(kits, 'embedded CSV'); return; }
+  }
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    try {
+      const res = await fetch('./electone_kit.csv', { cache: 'no-cache' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      const { kits, count } = parseKitCsvText(text);
+      if (count) applyBuiltinKits(kits, 'electone_kit.csv');
+    } catch (err) {
+      setStatus(`Could not auto-load electone_kit.csv (${err.message}). Place it next to index.html or use Kits → Import CSV/JSON.`);
+    }
+  } else {
+    setStatus('Opened locally (file://). Host on GitHub Pages with electone_kit.csv alongside index.html, or paste CSV into #builtinKitsCsv.');
+  }
 }
 function loadStoredPins() {
   try {
@@ -826,6 +929,7 @@ function refreshKitDropdowns() {
   });
 }
 function applyKitToChannel(ch, kitName) {
+  userSelectedKit = true;
   const kit = state.kits[kitName]; if (!kit) return;
   const bank = { msb: clamp7(kit.msb ?? 127), lsb: clamp7(kit.lsb ?? 0), pc: clamp7(kit.pc ?? 0) };
   if (ch === 8) { state.ch9Kit = kitName; state.ch9 = bank; }
@@ -1633,6 +1737,9 @@ document.getElementById('delKitBtn').onclick = () => {
   if (Object.keys(state.kits).length <= 1) { setStatus('At least one kit must remain.'); return; }
   const delName = state.mgrKit;
   delete state.kits[delName];
+  if (BUILTIN_KIT_DEFS[delName] || DEFAULT_KITS[delName]) {
+      const d = loadDeletedBuiltins(); d.add(delName); saveDeletedBuiltins(d);
+    }
   delete state.pinned[delName];
   const fallback = Object.keys(state.kits)[0];
   state.mgrKit = fallback;
@@ -1660,13 +1767,21 @@ document.getElementById('expKitJsonBtn').onclick = () => {
   a.download = state.mgrKit.replace(/\W+/g, '_') + '.json'; a.click(); URL.revokeObjectURL(a.href);
 };
 document.getElementById('rstKitsBtn').onclick = () => {
-  try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(PIN_STORAGE_KEY); } catch (_) {}
-  state.kits = clone(DEFAULT_KITS);
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(PIN_STORAGE_KEY);
+    localStorage.removeItem(DEL_BUILTINS_KEY);
+  } catch (_) {}
   state.pinned = {};
-  const k = Object.keys(state.kits)[0];
-  state.mgrKit = k; state.ch9Kit = k; state.ch10Kit = k;
+  userSelectedKit = false;
+  const restored = {};
+  Object.entries(BUILTIN_KIT_DEFS).forEach(([k, def]) => { restored[k] = clone(def); });
+  Object.entries(DEFAULT_KITS).forEach(([k, def]) => { if (!restored[k]) restored[k] = clone(def); });
+  state.kits = restored;
+  const pick = restored['Standard Kit 1'] ? 'Standard Kit 1' : Object.keys(restored)[0];
+  state.mgrKit = pick; state.ch9Kit = pick; state.ch10Kit = pick;
   persistKits(); persistPins(); refreshKitDropdowns(); renderKitManagerTable(); renderAll();
-  setStatus('Reset kits and pins to default GM Standard + Blank 80-Key.');
+  setStatus(`Reset to ${Object.keys(restored).length} default kit(s) and cleared pins.`);
 };
 function parseCsvLine(line) {
   const out = []; let cur = '', q = false;
@@ -2104,6 +2219,7 @@ document.getElementById('doExportBtn').onclick = () => {
 initDynButtons();
 refreshKitDropdowns();
 renderAll();
+loadBuiltinElectoneKits();
 </script>
 </body>
 </html>
